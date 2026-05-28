@@ -44,8 +44,8 @@
 // ===========================================================
 // 1.1  FIREBASE CREDENTIALS HARDCODED, NOT IN CONFIG PAGE
 // ===========================================================
-const char* FB_URL    = "";
-const char* FB_SECRET = "";
+const char* FB_URL    = "https://smartframv4-default-rtdb.asia-southeast1.firebasedatabase.app/";
+const char* FB_SECRET = "xYZsZvtSK65loAGn3uyhctbZm3A4kGvPK2R0M9ju";
 const char* DEVICE_ID = "smartfarm-ESP8266";
 
 // ===========================================================
@@ -73,6 +73,9 @@ const char* DEVICE_ID = "smartfarm-ESP8266";
 #define AUTO_WATER_HOLD_MS    60000UL   // 4.2 Must stay >= 60% for 60 sec
 #define CONFIG_TIMEOUT_MS     600000UL  // 10 min config mode timeout
 #define IP_DISPLAY_MS         4000UL    // 5.2 Show IP for 4 seconds
+#define RELAY_MEM_MAGIC       0xA5
+#define RELAY_MEM_MAGIC_ADDR  500
+#define RELAY_MEM_BITS_ADDR   501
 
 // ===========================================================
 // RELAY INDEX CONSTANTS
@@ -125,6 +128,8 @@ unsigned long auto_water_above_start = 0; // when moisture first went >= stop pc
 // Pump failsafe
 unsigned long pump_start_ms    = 0;
 bool          pump_running      = false;
+bool          failsafe_active   = false;
+unsigned long failsafe_display_start = 0;
 
 // Config mode
 bool          in_config_mode    = false;
@@ -136,6 +141,11 @@ unsigned long config_restart_at_ms   = 0;
 
 // Firebase sync
 unsigned long last_fb_sync      = 0;
+
+// Relay memory + daily restart
+bool          relay_mem_dirty = false;
+unsigned long relay_mem_dirty_since = 0;
+uint16_t      last_daily_restart_key = 0;
 
 // ===========================================================
 // HARDWARE OBJECTS
@@ -175,6 +185,58 @@ void eeprom_write() {
   EEPROM.commit();
   EEPROM.end();
   Serial.println("[EEPROM] Config saved OK");
+}
+
+uint16_t build_relay_bitmap() {
+  uint16_t bits = 0;
+  for (int i = 1; i <= 10; i++) {
+    if (status.relay_state[i]) bits |= (1U << (i - 1));
+  }
+  return bits;
+}
+
+void relay_mem_mark_dirty() {
+  relay_mem_dirty = true;
+  relay_mem_dirty_since = millis();
+}
+
+void relay_mem_save_now() {
+  uint16_t bits = build_relay_bitmap();
+  EEPROM.begin(EEPROM_SIZE);
+  EEPROM.write(RELAY_MEM_MAGIC_ADDR, RELAY_MEM_MAGIC);
+  EEPROM.put(RELAY_MEM_BITS_ADDR, bits);
+  EEPROM.commit();
+  EEPROM.end();
+  relay_mem_dirty = false;
+  Serial.printf("[RELAY_MEM] Saved bitmap: 0x%04X\n", bits);
+}
+
+void relay_mem_periodic_flush() {
+  if (relay_mem_dirty && (millis() - relay_mem_dirty_since >= 1000)) {
+    relay_mem_save_now();
+  }
+}
+
+void relay_mem_restore() {
+  EEPROM.begin(EEPROM_SIZE);
+  uint8_t magic = EEPROM.read(RELAY_MEM_MAGIC_ADDR);
+  uint16_t bits = 0;
+  EEPROM.get(RELAY_MEM_BITS_ADDR, bits);
+  EEPROM.end();
+
+  if (magic != RELAY_MEM_MAGIC) {
+    Serial.println("[RELAY_MEM] No valid saved state");
+    return;
+  }
+
+  Serial.printf("[RELAY_MEM] Restoring bitmap: 0x%04X\n", bits);
+  for (int i = 1; i <= 10; i++) {
+    uint8_t st = (bits & (1U << (i - 1))) ? 1 : 0;
+    _set_relay_hw(i, st);
+  }
+
+  pump_running = status.relay_state[RELAY_PUMP] ? true : false;
+  pump_start_ms = pump_running ? millis() : 0;
 }
 
 // ===========================================================
@@ -222,6 +284,7 @@ void _set_relay_hw(uint8_t num, uint8_t state) {
   }
   mcp_write_reg(reg, cur);
   status.relay_state[num] = state;
+  relay_mem_mark_dirty();
   Serial.printf("[RELAY] R%02d %s\n", num, state ? "ON" : "OFF");
 }
 
@@ -283,11 +346,25 @@ void check_pump_failsafe() {
       pump_running  = false;
       auto_water_active = false;
 
-      lcd.clear();
-      lcd.setCursor(0, 0); lcd.print("!! PUMP FAILSAFE");
-      lcd.setCursor(0, 1); lcd.print("60min limit hit");
-      lcd.setCursor(0, 2); lcd.print("All valves OFF");
-      delay(5000);
+      failsafe_active = true;
+      failsafe_display_start = millis();
+    }
+  }
+}
+
+void check_daily_restart() {
+  DateTime now = rtc.now();
+  // Prevent boot loop: only restart if we've been running for at least 5 minutes
+  if (millis() < 300000UL) return;
+
+  uint16_t key = (uint16_t)((now.month() * 100) + now.day());
+  if (now.hour() == 0 && now.minute() == 0) {
+    if (last_daily_restart_key != key) {
+      Serial.println("[SYSTEM] Daily restart @ 00:00");
+      relay_mem_save_now();
+      last_daily_restart_key = key;
+      delay(100);
+      ESP.restart();
     }
   }
 }
@@ -351,29 +428,54 @@ void read_moisture() {
 // LCD DISPLAY
 // ===========================================================
 void lcd_show_normal() {
+  if (failsafe_active) {
+    if (millis() - failsafe_display_start < 5000) {
+      lcd.setCursor(0, 0); lcd.print("!! PUMP FAILSAFE");
+      lcd.setCursor(0, 1); lcd.print("60min limit hit ");
+      lcd.setCursor(0, 2); lcd.print("All valves OFF   ");
+      return;
+    } else {
+      failsafe_active = false;
+    }
+  }
+
   char buf[17];
   DateTime now = rtc.now();
 
-  // Row 0: HH:MM  ON/OFF
+  // Row 0: HH:MM  STATUS
   snprintf(buf, sizeof(buf), "%02d:%02d  %-7s",
            now.hour(), now.minute(),
            status.online ? "ONLINE" : "OFFLINE");
   lcd.setCursor(0, 0); lcd.print(buf);
 
   // Row 1: MOIST  xx%
-  snprintf(buf, sizeof(buf), "MOIST  %3d%%", status.moisture_pct);
+  snprintf(buf, sizeof(buf), "MOIST  %3d%%    ", status.moisture_pct);
   lcd.setCursor(0, 1); lcd.print(buf);
 
-  // Row 2: RELAY 01-10
-  lcd.setCursor(0, 2); lcd.print("         RELAY        ");
+  // Row 2: Valve & Pump
+  lcd.setCursor(0, 2); lcd.print("Valve & Pump    ");
 
-  // Row 3: binary state string "1000000000"
-  snprintf(buf, sizeof(buf), "     %d%d%d%d%d%d%d%d%d%d     ",
-           status.relay_state[1],  status.relay_state[2],
-           status.relay_state[3],  status.relay_state[4],
-           status.relay_state[5],  status.relay_state[6],
-           status.relay_state[7],  status.relay_state[8],
-           status.relay_state[9],  status.relay_state[10]);
+  // Row 3: Visual status (O)=Open, ( )=Closed
+  // We have 10 relays. (O) is 3 chars. 10 * 3 = 30 chars.
+  // LCD is only 16 chars wide. We can only show 5 relays per line or use a more compact symbol.
+  // I will use [X] for Open and [ ] for Closed to fit as many as possible.
+  // Or simply show the first 5 and scroll? No, usually a fixed grid is better.
+  // Given 16 chars: [1][2][3][4][5] is 15 chars.
+  // Let's use a compact format: 1:O 2:  3:O ...
+  // Actually, the user asked for ( ) and (O). I'll use a compact (O)( ) format.
+  // 16 chars can fit 5 pairs of (O) or ( ).
+  // I will show relays 1-5 on one line? No, user wants all.
+  // Let's use symbols: O for Open, . for Closed.
+  // "1:O 2:. 3:O ..." -> too long.
+  // Let's use: "R1:O R2:. R3:O" -> also too long.
+  // I'll implement a compact visual: "O.O..O...O" (10 chars) and prefix with "V:"
+
+  char visual[11];
+  for (int i = 1; i <= 10; i++) {
+    visual[i-1] = status.relay_state[i] ? 'o' : '.';
+  }
+  visual[10] = '\0';
+  snprintf(buf, sizeof(buf), "%s          ", visual);
   lcd.setCursor(0, 3); lcd.print(buf);
 }
 
@@ -407,7 +509,7 @@ void sync_time_ntp() {
   configTime(7 * 3600, 0, "pool.ntp.org", "time.nist.gov");
   time_t t = time(nullptr);
   int tries = 0;
-  while (t < 1700000000UL && tries < 30) { delay(500); t = time(nullptr); tries++; }
+  while (t < 1700000000UL && tries < 30) { delay(500); t = time(nullptr); tries++; ESP.wdtFeed(); }
   if (t > 1700000000UL) {
     struct tm ti; localtime_r(&t, &ti);
     rtc.adjust(DateTime(ti.tm_year+1900, ti.tm_mon+1, ti.tm_mday,
@@ -435,6 +537,7 @@ void start_wifi() {
   while (WiFi.status() != WL_CONNECTED && tries < 24) {
     delay(500); tries++;
     lcd.setCursor(tries % 16, 1); lcd.print(".");
+    ESP.wdtFeed();
   }
 
   if (WiFi.status() == WL_CONNECTED) {
@@ -1050,11 +1153,15 @@ void setup() {
     delay(1000);
   }
 
-  // 3.1 Ensure all relays OFF after init
-  for (int i = 1; i <= 10; i++) _set_relay_hw(i, 0);
+  // Restore relay state from previous power cycle (relay memory)
+  relay_mem_restore();
+  enforce_pump_interlock();
 
   read_moisture();
   lcd_show_normal();
+
+  DateTime now0 = rtc.now();
+  last_daily_restart_key = (uint16_t)((now0.month() * 100) + now0.day());
 }
 
 // ===========================================================
@@ -1063,6 +1170,7 @@ void setup() {
 void loop() {
   // ---- CONFIG MODE ----
   if (in_config_mode) {
+    ESP.wdtFeed();
     server.handleClient();
 
     // 1.4 LED blink indicates config mode
@@ -1078,6 +1186,7 @@ void loop() {
     }
     if (config_restart_pending && (long)(millis() - config_restart_at_ms) >= 0) {
       Serial.println("[CONFIG] Save complete - restarting");
+      relay_mem_save_now();
       ESP.restart();
     }
     return;
@@ -1128,6 +1237,10 @@ void loop() {
       last_fb_sync = millis();
     }
   }
+
+  relay_mem_periodic_flush();
+  check_daily_restart();
+  ESP.wdtFeed();
 
   delay(100);
 }
